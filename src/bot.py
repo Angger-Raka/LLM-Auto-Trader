@@ -39,6 +39,7 @@ from src.risk.position_sizer import PositionSizer
 from src.risk.risk_manager import RiskManager
 from src.storage.database import Database
 from src.storage.retention import RetentionManager
+from src.telegram.bot_handler import TelegramCommandHandler
 from src.telegram.reporter import TelegramReporter
 from src.utils.errors import LLMBudgetExceededError
 from src.utils.logger import get_logger, setup_logging
@@ -196,6 +197,13 @@ class TradingBot:
             chat_id=settings.telegram.chat_id,
             min_interval_seconds=settings.telegram.min_notification_interval_seconds,
         )
+        self.telegram_commands = TelegramCommandHandler(
+            trading_bot=self,
+            bot_token=settings.telegram.bot_token,
+            chat_id=settings.telegram.chat_id,
+        )
+        self._paused: bool = False
+        self._last_analysis: dict | None = None
 
         # Symbols and aggregator (set during initialize)
         self._symbols: list[str] = []
@@ -295,12 +303,16 @@ class TradingBot:
         # Start WebSocket
         await self.websocket.start(self._symbols)
 
+        # Start two-way Telegram command listener
+        await self.telegram_commands.start()
+
         # Telegram startup message
         await self.telegram.send_startup_message(
             mode=self.settings.bot_mode,
             equity=equity,
             symbols=self._symbols,
             positions=self.position_manager.position_count,
+            reply_markup=self.telegram_commands.build_main_menu(self._paused),
         )
 
         log.info("bot_initialized", equity=equity, symbols=self._symbols,
@@ -604,7 +616,7 @@ class TradingBot:
             budget_ok=self.cost_tracker.can_afford_call(),
         )
 
-        if should_call and not self.circuit_breakers.is_trading_halted:
+        if should_call and not self._paused and not self.circuit_breakers.is_trading_halted:
             await self._run_llm_analysis(equity)
 
         # --- 6. Periodic tasks ---
@@ -664,6 +676,25 @@ class TradingBot:
             start = time.time()
             response = await self.llm_client.analyze(snapshot)
             elapsed_ms = int((time.time() - start) * 1000)
+
+            self._last_analysis = {
+                "timestamp": time.time(),
+                "elapsed_ms": elapsed_ms,
+                "trend": response.market_assessment.trend,
+                "regime": response.market_assessment.regime,
+                "confidence": response.market_assessment.confidence,
+                "key_factors": list(response.market_assessment.key_factors),
+                "next_check_minutes": response.next_check_minutes,
+                "risk_notes": response.risk_notes,
+                "actions": [
+                    {
+                        "action": a.action.value,
+                        "symbol": a.symbol,
+                        "reasoning": a.reasoning,
+                    }
+                    for a in response.actions
+                ],
+            }
 
             # Save LLM call to database
             llm_call_id = await self.db.save_llm_call(
@@ -804,11 +835,70 @@ class TradingBot:
             budget_ok=self.cost_tracker.can_afford_call(),
         )
 
+    @property
+    def is_paused(self) -> bool:
+        return self._paused
+
+    @property
+    def last_analysis(self) -> dict | None:
+        return self._last_analysis
+
+    def set_paused(self, paused: bool) -> None:
+        self._paused = paused
+        log.info("bot_pause_toggled", paused=paused)
+
+    def trigger_manual_analysis(self) -> None:
+        self.scheduler.force_next_call()
+        log.info("manual_analysis_triggered")
+
+    def reset_breakers(self) -> None:
+        self.circuit_breakers.reset_halt()
+        self.llm_client.reset_failures()
+
+    async def close_symbol_manual(self, symbol: str) -> dict | None:
+        """Close a single open position manually (e.g. via Telegram command)."""
+        pos = self.position_manager.get_position(symbol)
+        if pos is None:
+            return None
+
+        state = self.websocket.get_price_state(symbol)
+        price = state.current_price if (state and state.current_price > 0) else 0.0
+        if price <= 0:
+            ticker = await self.market.fetch_ticker(symbol)
+            price = ticker.last if ticker and ticker.last > 0 else (pos.mark_price or pos.entry_price)
+
+        if not self.settings.is_live:
+            fees = pos.notional * self.settings.exchange.taker_fee
+            trade = self.position_manager.close_position(symbol, price, fees)
+        else:
+            ccxt_side = "sell" if pos.side == "long" else "buy"
+            order = await self.market.trading_exchange.create_order(
+                symbol, "market", ccxt_side, pos.size, params={"reduceOnly": True},
+            )
+            fill_price = order.get("average", price) or price
+            fees = order.get("fee", {}).get("cost", 0) or 0
+            trade = self.position_manager.close_position(symbol, fill_price, fees)
+
+        if trade:
+            self.memory.record_trade(trade)
+            await self.db.save_trade(trade)
+        return trade
+
+    async def close_all_manual(self) -> int:
+        """Close all open positions manually and return how many were closed."""
+        closed = 0
+        for pos in list(self.position_manager.open_positions):
+            trade = await self.close_symbol_manual(pos.symbol)
+            if trade:
+                closed += 1
+        return closed
+
     async def shutdown(self, reason: str = "manual") -> None:
         """Graceful shutdown."""
         log.info("bot_shutting_down", reason=reason)
         self._running = False
 
+        await self.telegram_commands.stop()
         await self.telegram.send_shutdown_message(reason)
 
         # Close components

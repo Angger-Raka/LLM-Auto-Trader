@@ -249,6 +249,14 @@ class CircuitBreakers:
         """Reset size reduction factor after volatility normalizes."""
         self._size_reduction_factor = 1.0
 
+    def reset_halt(self) -> None:
+        """Manually clear trading halt and alert cooldowns."""
+        self._trading_halted = False
+        self._halt_until = 0
+        self._llm_halt_active = False
+        self._last_triggered.clear()
+        log.info("circuit_breaker_halt_reset")
+
     def check_trade_allowed(self, spread_pct: float = 0) -> tuple[bool, str]:
         """Quick check if a new trade is currently allowed."""
         if self.is_trading_halted:

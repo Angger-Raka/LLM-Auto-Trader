@@ -27,9 +27,7 @@ class SymbolConfig:
     """1 = highest. Used to drop low-priority symbols if context budget is tight."""
 
 
-# Default trading universe — mirrors the user's spec:
-#   USDT (collateral, not a tradable symbol)
-#   BTC, ETH, TRX, PAXG/XAUT (whichever is listed on the chosen exchange).
+# Default trading universe — BTC, ETH, SOL, XRP, TRX, NEAR, HYPE, and XAU (Gold).
 TRADING_SYMBOLS: list[SymbolConfig] = [
     SymbolConfig(
         symbol="BTC/USDT:USDT",
@@ -46,6 +44,20 @@ TRADING_SYMBOLS: list[SymbolConfig] = [
         priority=1,
     ),
     SymbolConfig(
+        symbol="SOL/USDT:USDT",
+        display_name="Solana",
+        asset_class="crypto",
+        max_leverage=5,
+        priority=1,
+    ),
+    SymbolConfig(
+        symbol="XRP/USDT:USDT",
+        display_name="XRP",
+        asset_class="crypto",
+        max_leverage=5,
+        priority=2,
+    ),
+    SymbolConfig(
         symbol="TRX/USDT:USDT",
         display_name="TRON",
         asset_class="crypto",
@@ -53,8 +65,22 @@ TRADING_SYMBOLS: list[SymbolConfig] = [
         priority=2,
     ),
     SymbolConfig(
-        symbol="PAXG/USDT:USDT",
-        display_name="PAX Gold",
+        symbol="NEAR/USDT:USDT",
+        display_name="NEAR Protocol",
+        asset_class="crypto",
+        max_leverage=5,
+        priority=2,
+    ),
+    SymbolConfig(
+        symbol="HYPE/USDT:USDT",
+        display_name="Hyperliquid",
+        asset_class="crypto",
+        max_leverage=5,
+        priority=2,
+    ),
+    SymbolConfig(
+        symbol="XAU/USDT:USDT",
+        display_name="Gold (XAU)",
         asset_class="commodity",
         max_leverage=3,
         priority=2,
@@ -80,17 +106,21 @@ SYMBOL_FALLBACKS: list[tuple[str, SymbolConfig]] = [
         "TRX/USDT:USDT",
         SymbolConfig("TRX/USDT", "TRON (spot)", "crypto", 1, priority=2),
     ),
-    # PAXG/XAUT cross-fallbacks (some exchanges list one but not the other).
+    # Gold cross-fallbacks (some exchanges list PAXG/XAUT instead of XAU).
     (
-        "PAXG/USDT:USDT",
+        "XAU/USDT:USDT",
+        SymbolConfig("PAXG/USDT:USDT", "PAX Gold", "commodity", 3, priority=2),
+    ),
+    (
+        "XAU/USDT:USDT",
         SymbolConfig("XAUT/USDT:USDT", "Tether Gold", "commodity", 3, priority=2),
     ),
     (
-        "PAXG/USDT:USDT",
+        "XAU/USDT:USDT",
         SymbolConfig("PAXG/USDT", "PAX Gold (spot)", "commodity", 1, priority=2),
     ),
     (
-        "PAXG/USDT:USDT",
+        "XAU/USDT:USDT",
         SymbolConfig("XAUT/USDT", "Tether Gold (spot)", "commodity", 1, priority=2),
     ),
 ]

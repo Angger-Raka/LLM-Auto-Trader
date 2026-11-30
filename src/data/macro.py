@@ -79,8 +79,12 @@ class MacroCollector:
                 if data.empty or len(data) < 2:
                     continue
 
-                current = float(data["Close"].iloc[-1])
-                prev = float(data["Close"].iloc[-2])
+                close = data["Close"].squeeze()
+                if len(close) < 2:
+                    continue
+
+                current = float(close.iloc[-1])
+                prev = float(close.iloc[-2])
                 change_pct = ((current - prev) / prev * 100) if prev else 0
 
                 snapshot.indicators[name] = MacroIndicator(

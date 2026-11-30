@@ -16,6 +16,9 @@ from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
 from src.utils.errors import LLMParseError
+from src.utils.logger import get_logger
+
+log = get_logger(__name__)
 
 
 def _quote_ccy() -> str:
@@ -95,6 +98,179 @@ class LLMResponse(BaseModel):
     risk_notes: str = ""
 
 
+_TREND_SYNONYMS: dict[str, str] = {
+    "bullish": "bullish",
+    "up": "bullish",
+    "uptrend": "bullish",
+    "long": "bullish",
+    "bearish": "bearish",
+    "down": "bearish",
+    "downtrend": "bearish",
+    "short": "bearish",
+    "neutral": "neutral",
+    "sideways": "neutral",
+    "flat": "neutral",
+    "calm": "neutral",
+    "mixed": "neutral",
+}
+
+_REGIME_SYNONYMS: dict[str, str] = {
+    "trending_up": "trending_up",
+    "bull": "trending_up",
+    "bullish": "trending_up",
+    "uptrend": "trending_up",
+    "trend_up": "trending_up",
+    "trending_down": "trending_down",
+    "bear": "trending_down",
+    "bearish": "trending_down",
+    "downtrend": "trending_down",
+    "trend_down": "trending_down",
+    "ranging": "ranging",
+    "calm": "ranging",
+    "sideways": "ranging",
+    "chop": "ranging",
+    "choppy": "ranging",
+    "consolidation": "ranging",
+    "range": "ranging",
+    "flat": "ranging",
+    "neutral": "ranging",
+    "volatile": "volatile",
+    "high_vol": "volatile",
+    "crisis": "volatile",
+    "turbulent": "volatile",
+    "whipsaw": "volatile",
+    "stressed": "volatile",
+}
+
+
+_NO_ACTION_SYNONYMS = {
+    "hold",
+    "wait",
+    "none",
+    "no_action",
+    "no_trade",
+    "skip",
+    "avoid",
+    "close_or_avoid",
+    "stay_flat",
+}
+
+_POSITION_SIZING_ACTIONS = {
+    "open_long",
+    "open_short",
+    "add_to_position",
+    "reduce_position",
+}
+
+
+def _normalize_response_data(data: dict) -> dict:
+    """Coerce common LLM formatting deviations to match ``LLMResponse``."""
+    out = dict(data)
+
+    raw_ma = out.get("market_assessment")
+    ma = dict(raw_ma) if isinstance(raw_ma, dict) else {}
+    raw_trend = str(ma.get("trend") or "neutral").strip().lower()
+    ma["trend"] = _TREND_SYNONYMS.get(raw_trend, "neutral")
+
+    try:
+        conf = float(ma.get("confidence", 0.5))
+    except (TypeError, ValueError):
+        conf = 0.5
+    if 1.0 < conf <= 100.0:
+        conf = conf / 100.0
+    ma["confidence"] = max(0.0, min(1.0, conf))
+
+    raw_regime = str(ma.get("regime") or "ranging").strip().lower()
+    ma["regime"] = _REGIME_SYNONYMS.get(raw_regime, "ranging")
+
+    raw_kf = ma.get("key_factors")
+    if isinstance(raw_kf, list):
+        kf = [str(item).strip() for item in raw_kf if str(item).strip()]
+    else:
+        kf = []
+    if not kf:
+        kf = ["Market conditions assessed"]
+    ma["key_factors"] = kf[:5]
+    out["market_assessment"] = ma
+
+    raw_actions = out.get("actions")
+    if not isinstance(raw_actions, list):
+        raw_actions = []
+    normalized_actions: list[dict] = []
+    for idx, item in enumerate(raw_actions):
+        if not isinstance(item, dict):
+            continue
+        act = dict(item)
+        if isinstance(act.get("action"), str):
+            action_slug = re.sub(r"[\s\-]+", "_", act["action"].strip().lower())
+            if action_slug in _NO_ACTION_SYNONYMS:
+                action_slug = "hold"
+            act["action"] = action_slug
+
+        if act.get("action") not in _POSITION_SIZING_ACTIONS:
+            for num_field in ("size_pct", "leverage"):
+                val = act.get(num_field)
+                if val is not None:
+                    try:
+                        if float(val) <= 0:
+                            act[num_field] = None
+                    except (TypeError, ValueError):
+                        act[num_field] = None
+
+        reasoning = act.get("reasoning")
+        if not isinstance(reasoning, str) or len(reasoning.strip()) < 5:
+            fallback = ""
+            for key in ("reason", "rationale", "explanation", "note", "summary"):
+                val = act.get(key)
+                if isinstance(val, str) and len(val.strip()) >= 5:
+                    fallback = val.strip()
+                    break
+            if not fallback:
+                act_name = act.get("action") or "hold"
+                sym = act.get("symbol") or "market"
+                fallback = f"{act_name} {sym} per market assessment"
+            reasoning = fallback
+        else:
+            reasoning = reasoning.strip()
+        if len(reasoning) < 5:
+            reasoning = f"{reasoning} note".strip().ljust(5, ".")
+        act["reasoning"] = reasoning[:500]
+
+        try:
+            TradeAction.model_validate(act)
+        except Exception as e:
+            log.warning(
+                "llm_action_dropped",
+                index=idx,
+                action=act.get("action"),
+                symbol=act.get("symbol"),
+                error=str(e),
+            )
+            continue
+
+        normalized_actions.append(act)
+
+    if len(normalized_actions) > 4:
+        non_hold = [a for a in normalized_actions if a.get("action") != "hold"]
+        hold = [a for a in normalized_actions if a.get("action") == "hold"]
+        normalized_actions = (non_hold + hold)[:4]
+    out["actions"] = normalized_actions
+
+    try:
+        nc = int(float(out.get("next_check_minutes", 30)))
+    except (TypeError, ValueError):
+        nc = 30
+    out["next_check_minutes"] = max(5, min(120, nc))
+
+    risk_notes = out.get("risk_notes")
+    if risk_notes is None:
+        out["risk_notes"] = ""
+    elif not isinstance(risk_notes, str):
+        out["risk_notes"] = str(risk_notes)
+
+    return out
+
+
 def parse_llm_response(raw_text: str) -> LLMResponse:
     """Parse and validate raw LLM text into structured response.
 
@@ -121,8 +297,12 @@ def parse_llm_response(raw_text: str) -> LLMResponse:
     except json.JSONDecodeError as e:
         raise LLMParseError(f"Invalid JSON: {e}") from e
 
+    if not isinstance(data, dict):
+        raise LLMParseError("Validation error: root JSON value must be an object")
+
     try:
-        return LLMResponse.model_validate(data)
+        normalized = _normalize_response_data(data)
+        return LLMResponse.model_validate(normalized)
     except Exception as e:
         raise LLMParseError(f"Validation error: {e}") from e
 

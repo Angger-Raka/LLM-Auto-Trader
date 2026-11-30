@@ -205,6 +205,10 @@ class TradingLLMClient:
     def consecutive_failures(self) -> int:
         return self._consecutive_failures
 
+    def reset_failures(self) -> None:
+        """Reset consecutive failure counter (e.g. after halt cooldown expires)."""
+        self._consecutive_failures = 0
+
 
 def render_system_prompt_for(settings: object) -> str:
     """Helper for ``TradingBot``: build a system prompt from Settings."""

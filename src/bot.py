@@ -67,6 +67,7 @@ class TradingBot:
             data_exchange_ids=settings.exchange.data_exchanges,
             market_type=settings.exchange.market_type,
             quote_currency=settings.exchange.quote_currency,
+            paper_mode=not settings.is_live,
         )
         self.websocket = WebSocketManager(
             exchange_id=settings.exchange.name,
@@ -344,10 +345,15 @@ class TradingBot:
 
                 # Wait for next tick or shutdown
                 wait_seconds = self._get_sleep_time()
+                sleep_for = (
+                    30.0
+                    if self.circuit_breakers.is_trading_halted
+                    else max(5.0, min(wait_seconds, 30.0))
+                )
                 try:
                     await asyncio.wait_for(
                         self._shutdown_event.wait(),
-                        timeout=min(wait_seconds, 30),  # Check at least every 30s
+                        timeout=sleep_for,
                     )
                     break  # Shutdown requested
                 except asyncio.TimeoutError:
@@ -525,6 +531,12 @@ class TradingBot:
 
         daily_pnl_pct = (equity - self._daily_start_equity) / self._daily_start_equity if self._daily_start_equity else 0
 
+        if self.circuit_breakers.consume_llm_halt_expired():
+            self.llm_client.reset_failures()
+
+        ws_age = self.websocket.seconds_since_last_update
+        ws_age = 0.0 if ws_age > 86400 else ws_age
+
         breaker_events = self.circuit_breakers.check_all(
             current_equity=equity,
             peak_equity=self.position_manager.peak_equity,
@@ -533,7 +545,7 @@ class TradingBot:
             avg_atr_pct=avg_atr_pct,
             spread_pct=spread_pct,
             funding_rate=funding_rate,
-            ws_seconds_since_update=self.websocket.seconds_since_last_update,
+            ws_seconds_since_update=ws_age,
             llm_consecutive_failures=self.llm_client.consecutive_failures,
         )
 

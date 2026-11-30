@@ -64,6 +64,8 @@ class MarketDataCollector:
         data_exchange_ids: tuple[str, ...] = (),
         market_type: str = "swap",
         quote_currency: str = "USDT",
+        paper_mode: bool = False,
+        paper_balance: float = 10000.0,
     ):
         self._trading_exchange_id = trading_exchange_id
         self._trading_api_key = trading_api_key
@@ -71,6 +73,8 @@ class MarketDataCollector:
         self._data_exchange_ids = data_exchange_ids
         self._market_type = market_type
         self._quote_currency = quote_currency
+        self._paper_mode = paper_mode
+        self._paper_balance = paper_balance
 
         self._trading_exchange: ccxt.Exchange | None = None
         self._data_exchanges: dict[str, ccxt.Exchange] = {}
@@ -215,18 +219,38 @@ class MarketDataCollector:
 
     # --- Open Interest ---
 
+    @staticmethod
+    def _build_oi_record(symbol: str, source: str, oi: dict) -> dict:
+        return {
+            "symbol": symbol,
+            "open_interest": float(oi.get("openInterestAmount") or 0),
+            "open_interest_value": float(oi.get("openInterestValue") or 0),
+            "source": source,
+            "timestamp": time.time(),
+        }
+
     async def fetch_open_interest(self, symbol: str) -> dict | None:
-        """Fetch open interest data."""
+        """Fetch open interest data, falling back to data exchanges if unsupported."""
         try:
             oi = await self.trading_exchange.fetch_open_interest(symbol)
-            return {
-                "symbol": symbol,
-                "open_interest": oi.get("openInterestAmount", 0),
-                "open_interest_value": oi.get("openInterestValue", 0),
-                "timestamp": time.time(),
-            }
-        except Exception as e:
-            log.warning("fetch_oi_failed", symbol=symbol, error=str(e))
+            return self._build_oi_record(symbol, self._trading_exchange_id, oi)
+        except Exception as primary_err:
+            fallback_record: dict | None = None
+            for name, ex in self._data_exchanges.items():
+                if symbol not in ex.markets:
+                    continue
+                try:
+                    oi = await ex.fetch_open_interest(symbol)
+                    rec = self._build_oi_record(symbol, name, oi)
+                    if rec["open_interest_value"] > 0:
+                        return rec
+                    if fallback_record is None and rec["open_interest"] > 0:
+                        fallback_record = rec
+                except Exception:
+                    continue
+            if fallback_record is not None:
+                return fallback_record
+            log.warning("fetch_oi_failed", symbol=symbol, error=str(primary_err))
             return None
 
     # --- Cross-Exchange Data ---
@@ -264,6 +288,13 @@ class MarketDataCollector:
         a few Bybit markets) use USDC, USD, or BTC instead — set
         ``EXCHANGE_QUOTE_CCY`` accordingly.
         """
+        if self._paper_mode and not self._trading_api_key:
+            return {
+                "total": self._paper_balance,
+                "free": self._paper_balance,
+                "used": 0.0,
+                "currency": self._quote_currency,
+            }
         try:
             balance = await self.trading_exchange.fetch_balance()
             quote = balance.get(self._quote_currency, {})
@@ -281,6 +312,8 @@ class MarketDataCollector:
 
     async def fetch_positions(self) -> list[dict]:
         """Fetch open positions from trading exchange."""
+        if self._paper_mode and not self._trading_api_key:
+            return []
         try:
             positions = await self.trading_exchange.fetch_positions()
             return [

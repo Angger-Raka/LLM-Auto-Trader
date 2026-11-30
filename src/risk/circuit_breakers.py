@@ -59,6 +59,7 @@ class CircuitBreakers:
         max_funding_rate_8h: float = 0.001,
         ws_disconnect_seconds: int = 60,
         llm_failure_threshold: int = 3,
+        alert_cooldown_seconds: float = 300.0,
     ):
         self.max_drawdown_pct = max_drawdown_pct
         self.drawdown_warning_pct = drawdown_warning_pct
@@ -71,12 +72,31 @@ class CircuitBreakers:
         self.max_funding_rate_8h = max_funding_rate_8h
         self.ws_disconnect_seconds = ws_disconnect_seconds
         self.llm_failure_threshold = llm_failure_threshold
+        self.alert_cooldown_seconds = alert_cooldown_seconds
 
         self._events: list[BreakerEvent] = []
         self._recent_losses: list[tuple[float, float]] = []  # (timestamp, loss_pct)
         self._trading_halted = False
         self._halt_until: float = 0
         self._size_reduction_factor: float = 1.0
+        self._last_triggered: dict[BreakerType, float] = {}
+        self._llm_halt_active: bool = False
+
+    def _should_emit(self, breaker_type: BreakerType) -> bool:
+        """Throttle repeated alert emission per breaker type."""
+        now = time.time()
+        last = self._last_triggered.get(breaker_type)
+        if last is not None and (now - last) < self.alert_cooldown_seconds:
+            return False
+        self._last_triggered[breaker_type] = now
+        return True
+
+    def consume_llm_halt_expired(self) -> bool:
+        """Return True once when an LLM-failure halt expires so failures can reset."""
+        if self._llm_halt_active and not self.is_trading_halted:
+            self._llm_halt_active = False
+            return True
+        return False
 
     @property
     def is_trading_halted(self) -> bool:
@@ -156,57 +176,64 @@ class CircuitBreakers:
 
         # --- 5. Connectivity ---
         if ws_seconds_since_update > self.ws_disconnect_seconds:
-            event = BreakerEvent(
-                breaker_type=BreakerType.CONNECTIVITY,
-                action=BreakerAction.CLOSE_ALL,
-                reason=f"WebSocket disconnected for {ws_seconds_since_update:.0f}s",
-                details={"seconds": ws_seconds_since_update},
-            )
-            triggered.append(event)
-            log.critical("circuit_breaker_connectivity", seconds=ws_seconds_since_update)
+            if self._should_emit(BreakerType.CONNECTIVITY):
+                event = BreakerEvent(
+                    breaker_type=BreakerType.CONNECTIVITY,
+                    action=BreakerAction.CLOSE_ALL,
+                    reason=f"WebSocket disconnected for {ws_seconds_since_update:.0f}s",
+                    details={"seconds": ws_seconds_since_update},
+                )
+                triggered.append(event)
+                log.critical("circuit_breaker_connectivity", seconds=ws_seconds_since_update)
 
         # --- 6. LLM Failure ---
         if llm_consecutive_failures >= self.llm_failure_threshold:
-            event = BreakerEvent(
-                breaker_type=BreakerType.LLM_FAILURE,
-                action=BreakerAction.TIGHTEN_STOPS,
-                reason=f"LLM failed {llm_consecutive_failures} consecutive calls",
-                details={"failures": llm_consecutive_failures},
-            )
-            triggered.append(event)
-            self._halt_trading(900)  # halt new trades for 15 min
-            log.warning("circuit_breaker_llm_failure", failures=llm_consecutive_failures)
+            if not self.is_trading_halted:
+                self._halt_trading(900)  # halt new trades for 15 min
+                self._llm_halt_active = True
+            if self._should_emit(BreakerType.LLM_FAILURE):
+                event = BreakerEvent(
+                    breaker_type=BreakerType.LLM_FAILURE,
+                    action=BreakerAction.TIGHTEN_STOPS,
+                    reason=f"LLM failed {llm_consecutive_failures} consecutive calls",
+                    details={"failures": llm_consecutive_failures},
+                )
+                triggered.append(event)
+                log.warning("circuit_breaker_llm_failure", failures=llm_consecutive_failures)
 
         # --- 7. Spread Anomaly ---
         if spread_pct > self.max_spread_pct:
-            event = BreakerEvent(
-                breaker_type=BreakerType.SPREAD_ANOMALY,
-                action=BreakerAction.HALT_NEW,
-                reason=f"Spread {spread_pct*100:.3f}% exceeds max {self.max_spread_pct*100:.3f}%",
-                details={"spread_pct": spread_pct},
-            )
-            triggered.append(event)
+            if self._should_emit(BreakerType.SPREAD_ANOMALY):
+                event = BreakerEvent(
+                    breaker_type=BreakerType.SPREAD_ANOMALY,
+                    action=BreakerAction.HALT_NEW,
+                    reason=f"Spread {spread_pct*100:.3f}% exceeds max {self.max_spread_pct*100:.3f}%",
+                    details={"spread_pct": spread_pct},
+                )
+                triggered.append(event)
 
         # --- 8. Funding Rate ---
         if abs(funding_rate) > self.max_funding_rate_8h:
-            event = BreakerEvent(
-                breaker_type=BreakerType.FUNDING_RATE,
-                action=BreakerAction.ALERT_ONLY,
-                reason=f"Funding rate {funding_rate*100:.4f}% exceeds threshold",
-                details={"funding_rate": funding_rate},
-            )
-            triggered.append(event)
+            if self._should_emit(BreakerType.FUNDING_RATE):
+                event = BreakerEvent(
+                    breaker_type=BreakerType.FUNDING_RATE,
+                    action=BreakerAction.ALERT_ONLY,
+                    reason=f"Funding rate {funding_rate*100:.4f}% exceeds threshold",
+                    details={"funding_rate": funding_rate},
+                )
+                triggered.append(event)
 
         # --- 9. Margin Warning ---
         if margin_ratio is not None and margin_ratio > 0.8:
-            event = BreakerEvent(
-                breaker_type=BreakerType.MARGIN_WARNING,
-                action=BreakerAction.CLOSE_ALL,
-                reason=f"Margin ratio {margin_ratio*100:.0f}% approaching liquidation",
-                details={"margin_ratio": margin_ratio},
-            )
-            triggered.append(event)
-            log.critical("circuit_breaker_margin", ratio=margin_ratio)
+            if self._should_emit(BreakerType.MARGIN_WARNING):
+                event = BreakerEvent(
+                    breaker_type=BreakerType.MARGIN_WARNING,
+                    action=BreakerAction.CLOSE_ALL,
+                    reason=f"Margin ratio {margin_ratio*100:.0f}% approaching liquidation",
+                    details={"margin_ratio": margin_ratio},
+                )
+                triggered.append(event)
+                log.critical("circuit_breaker_margin", ratio=margin_ratio)
 
         self._events.extend(triggered)
         return triggered
